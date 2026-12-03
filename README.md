@@ -45,3 +45,65 @@ python3 -m unittest -v test_dashboard test_history test_session_lifecycle
 ```
 
 The Arduino Uno firmware has not been recompiled or tested against hardware as part of this UI release. **Human-connected electrode tests require the course electrical safety sign-off.**
+
+
+## Downstream Integrations
+
+AmpuTrain supports independent downstream systems such as Hapkit and a game. Both receive processed EMG activation data from the Python orchestrator.
+
+### 1. Shared EMG Message Contract
+
+All consumers receive newline-terminated messages in this format:
+
+```text
+EMG_STATE,<E1_ACTIVE>,<E1_AMPLITUDE>,<E2_ACTIVE>,<E2_AMPLITUDE>
+```
+
+Example:
+
+```text
+EMG_STATE,1,80,0,15
+```
+
+- **ACTIVE:** `1` when the sensor crosses its activation threshold; otherwise `0`.
+- **AMPLITUDE:** Normalized EMG strength between 0 and 100, based on the sensor's calibrated range.
+
+Amplitude can be nonzero even when the sensor is inactive.
+
+The Arduino performs threshold detection and normalization. Python forwards the messages to connected consumers.
+
+### 2. Hapkit Integration
+
+**Communication:** USB serial to a separate Hapkit Arduino.
+
+**Expected behavior:**
+
+- E1 active only: Move Hapkit right, proportional to E1 amplitude.
+- E2 active only: Move Hapkit left, proportional to E2 amplitude.
+- Both active: Generate vibration instead of position control.
+- Neither active: Enter a neutral or inactive state.
+- Enforce motor limits and safely stop actuation if communication is lost.
+
+| EMG state | Example Hapkit action |
+|---|---|
+| `1,80,0,15` | Move right to 80% of configured range |
+| `0,10,1,70` | Move left to 70% of configured range |
+| `1,70,1,80` | Vibrate |
+| `0,10,0,15` | Neutral/inactive |
+
+The Hapkit controller is responsible for its own movement and safety logic.
+
+### 3. Game Integration
+
+**Communication:** Virtual serial port using a Linux pseudo-terminal (PTY).
+
+**Expected implementation:**
+
+- Run as an independent process and expose a virtual serial port.
+- Receive and parse `EMG_STATE` messages.
+- Map E1-only, E2-only, both-active, and neither-active states to game actions.
+- Use normalized amplitude for proportional game controls where appropriate.
+- Process the latest available state rather than delayed, outdated messages.
+- Return to a neutral state when communication stops.
+
+The game developer decides how each EMG state maps to game actions. AmpuTrain only provides the normalized activation data.
