@@ -1,6 +1,6 @@
 /*
  BIOE Controller / Arduino Uno (ATmega328P)
- Protocol V1: exactly matches bioe_serial_v3/virtual_arduino.py
+ Hardware serial protocol V1: matches virtual_arduino.py (no episode logic)
  Serial 115200 8N1, newline-terminated ASCII.
 
  E1 A0 = MyoWare ENV; E2 A1 = MyoWare ENV
@@ -52,12 +52,11 @@ static bool streaming = false;
 static uint16_t sampleRateHz = 100;
 static uint32_t nextSampleUs = 0;
 static uint32_t emgSeq[2] = {0, 0};
-// Per-channel calibration; changed only outside marked episodes.
+// Per-channel calibration, managed by host application.
 static uint16_t emgMin[2] = {0, 0};
 static uint16_t emgMax[2] = {1023, 1023};
 static uint16_t emgThreshold[2] = {200, 200};
 static uint16_t latestAdc[2] = {0, 0};
-static bool episodeActive = false;
 static uint32_t nextStateUs = 0;
 static const uint32_t STATE_INTERVAL_US = 50000UL; // 20 Hz
 
@@ -107,11 +106,6 @@ static void emitState(uint8_t i) {
   char buf[64];
   snprintf(buf, sizeof(buf), "STATE,%lu,%s,%s",
            (unsigned long)micros(), DEV_NAME[i], stateName(i));
-  queueLine(buf);
-}
-static void emitSession(const char *name) {
-  char buf[48];
-  snprintf(buf, sizeof(buf), "SESSION,%lu,%s", (unsigned long)micros(), name);
   queueLine(buf);
 }
 static void emitMotor(uint8_t m, uint8_t value, uint32_t t_us) {
@@ -273,7 +267,6 @@ static void dispatch(char *line) {
   if (strcmp(op, "SET_EMG") == 0 && argc == 3) {
     int8_t dev = deviceIndex(args[0]);
     if (dev < 0 || dev > 1) { ackErr(req,"INVALID_DEVICE"); return; }
-    if (episodeActive) { ackErr(req,"EPISODE_ACTIVE"); return; }
     uint32_t v;
     if (!parseNumber(args[2],&v) || v>1023) {ackErr(req,"INVALID_ARGUMENT");return;}
     uint16_t mn=emgMin[dev],mx=emgMax[dev],th=emgThreshold[dev];
@@ -329,31 +322,15 @@ static void dispatch(char *line) {
   if (strcmp(op, "STREAM") == 0 && argc == 1) {
     if (strcmp(args[0], "START") == 0) {
       if (streaming) {ackErr(req,"INVALID_STATE");return;}
-      streaming = true; episodeActive = false; nextSampleUs = micros();nextStateUs = nextSampleUs;
-      ackOK(req); emitSession("START"); return;
+      streaming = true; nextSampleUs = micros();nextStateUs = nextSampleUs;
+      ackOK(req); return;
     }
     if (strcmp(args[0], "STOP") == 0) {
       if (!streaming) {ackErr(req,"INVALID_STATE");return;}
-      streaming = false;episodeActive = false;
+      streaming = false;
       for (uint8_t m = 0; m < 2; ++m) stopMotor(m);
-      emitSession("STOP"); ackOK(req); return;
+      ackOK(req); return;
     }
-  }
-  if (strcmp(op, "MARK") == 0 && argc == 1) {
-    if (!streaming) {ackErr(req,"INVALID_STATE");return;}
-    if (strcmp(args[0],"RECORD_START") != 0 && strcmp(args[0],"RECORD_STOP") != 0) {
-      ackErr(req,"INVALID_ARGUMENT");return;
-    }
-    if (strcmp(args[0],"RECORD_START")==0) {
-      if (episodeActive) {ackErr(req,"INVALID_STATE");return;}
-      episodeActive=true;
-    } else {
-      if (!episodeActive) {ackErr(req,"INVALID_STATE");return;}
-      episodeActive=false;
-    }
-    char buf[64];
-    snprintf(buf, sizeof(buf), "MARK,%lu,%s", (unsigned long)micros(), args[0]);
-    queueLine(buf); ackOK(req); return;
   }
   ackErr(req, "INVALID_COMMAND");
 }

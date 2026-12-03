@@ -11,7 +11,7 @@ class Device:
         self.enabled={d:False for d in PINS}
         self.intensity={m:50 for m in MOTORS};self.duration={m:500 for m in MOTORS}
         self.pwm={m:0 for m in MOTORS};self.motor_deadline={m:None for m in MOTORS}
-        self.rate=100;self.streaming=False;self.episode_active=False;self.seq={e:0 for e in EMGS}
+        self.rate=100;self.streaming=False;self.seq={e:0 for e in EMGS}
         self.calibration={e:{'min':0,'max':1023,'threshold':200} for e in EMGS}
         self.latest_adc={e:0 for e in EMGS};self.state_rate=20;self.next_state=time.monotonic()
         self.rng=random.Random(7);self.next_sample=time.monotonic()
@@ -73,7 +73,6 @@ class Device:
             if op=='SET_EMG' and len(a)==3:
                 e,field,value=a[0],a[1].lower(),int(a[2])
                 if e not in EMGS:raise ValueError('INVALID_DEVICE')
-                if self.episode_active:raise ValueError('EPISODE_ACTIVE')
                 if field not in ('min','max','threshold') or not 0<=value<=1023:raise ValueError('INVALID_ARGUMENT')
                 c=dict(self.calibration[e]);c[field]=value
                 if not c['min']<c['max'] or not c['min']<=c['threshold']<=c['max']:raise ValueError('INVALID_ARGUMENT')
@@ -101,27 +100,17 @@ class Device:
             if op=='STREAM' and len(a)==1:
                 if a[0]=='START':
                     if self.streaming:raise ValueError('INVALID_STATE')
-                    self.streaming=True;self.episode_active=False;self.next_sample=time.monotonic();self.next_state=time.monotonic();self.ack(req)
-                    self.send(f'SESSION,{self.micros()},START');return
+                    self.streaming=True;self.next_sample=time.monotonic();self.next_state=time.monotonic();self.ack(req)
+                    return
                 if a[0]=='STOP':
                     if not self.streaming:raise ValueError('INVALID_STATE')
-                    self.streaming=False;self.episode_active=False
+                    self.streaming=False
                     for m in MOTORS:self.stop_motor(m)
-                    self.send(f'SESSION,{self.micros()},STOP');self.ack(req);return
-            if op=='MARK' and len(a)==1:
-                if not self.streaming:raise ValueError('INVALID_STATE')
-                if a[0] not in ('RECORD_START','RECORD_STOP'):raise ValueError('INVALID_ARGUMENT')
-                if a[0]=='RECORD_START':
-                    if self.episode_active:raise ValueError('INVALID_STATE')
-                    self.episode_active=True
-                else:
-                    if not self.episode_active:raise ValueError('INVALID_STATE')
-                    self.episode_active=False
-                self.send(f'MARK,{self.micros()},{a[0]}');self.ack(req);return
+                    self.ack(req);return
             raise ValueError('INVALID_COMMAND')
         except (TypeError,ValueError) as exc:
             code=str(exc)
-            if code not in ('INVALID_DEVICE','INVALID_ARGUMENT','INVALID_STATE','INVALID_COMMAND','DEVICE_DISABLED','DEVICE_BUSY','EPISODE_ACTIVE'):code='INVALID_ARGUMENT'
+            if code not in ('INVALID_DEVICE','INVALID_ARGUMENT','INVALID_STATE','INVALID_COMMAND','DEVICE_DISABLED','DEVICE_BUSY'):code='INVALID_ARGUMENT'
             self.err(req,code)
 
     def tick(self):

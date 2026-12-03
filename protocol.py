@@ -2,8 +2,8 @@
 Command: CMD,id,OP[,arg...]
 Reply:   ACK,id,OK[,fields...] or ACK,id,ERR,CODE
 Async:   BOOT,1,boot_id | EMG,t_us,seq,E1,adc | MOTOR,t_us,M1,ON,pwm |
-         MARK,t_us,RECORD_START | STATE,t_us,E1,ENABLED | SESSION,t_us,START
-All timings originate on device. t_us is a uint32 micros() timestamp (wraps).
+         STATE,t_us,E1,ENABLED
+Arduino events use uint32 micros() timestamps (wraps). Episode markers belong to Python.
 The serial link is shared; command ACKs may interleave with events.
 """
 PINS = {'E1':'A0','E2':'A1','M1':'D5','M2':'D6'}
@@ -29,7 +29,5 @@ def parse(line):
         return {'type':'emg_state','t_us':int(parts[1]),'e1_active':int(parts[2]),'e1_amp':int(parts[3]),'e2_active':int(parts[4]),'e2_amp':int(parts[5])}
     if tag=='MOTOR' and len(parts)==5:
         return {'type':'motor','t_us':int(parts[1]),'device':parts[2],'event':parts[3],'pwm':int(parts[4])}
-    if tag=='MARK' and len(parts)==3:return {'type':'marker','t_us':int(parts[1]),'event':parts[2]}
     if tag=='STATE' and len(parts)==4:return {'type':'state','t_us':int(parts[1]),'device':parts[2],'status':parts[3]}
-    if tag=='SESSION' and len(parts)==3:return {'type':'session','t_us':int(parts[1]),'event':parts[2]}
     raise ValueError('Unknown or malformed frame: '+line[:100])

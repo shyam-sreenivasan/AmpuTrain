@@ -30,7 +30,7 @@ def analyze_session(folder, detailed=False):
     completed = bool(meta.get('ended_utc'))
     marks = rows(folder, 'markers')
     bounds = marker_bounds(marks)
-    valid = completed and bounds is not None
+    valid = completed and meta.get('state') == 'CLOSED' and bounds is not None
     motors = rows(folder, 'motor_events')
     emg = rows(folder, 'emg')
     states = rows(folder, 'emg_state')

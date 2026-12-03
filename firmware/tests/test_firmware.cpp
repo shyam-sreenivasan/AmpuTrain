@@ -30,9 +30,9 @@ int main(){
   contains(command("CMD,9,DISABLE,M1"),"M1,OFF,0");
   assert(motorPWM[0]==0);
   contains(command("CMD,10,SET_RATE,100"),"ACK,10,OK");
-  contains(command("CMD,11,STREAM,START"),"SESSION,");
+  contains(command("CMD,11,STREAM,START"),"ACK,11,OK");
   auto v=command("CMD,12,MARK,RECORD_START");
-  contains(v,"ACK,12,OK");contains(v,"RECORD_START");
+  contains(v,"ACK,12,ERR,INVALID_COMMAND");
   contains(v,"EMG,");
   contains(command("CMD,13,PULSE,M2,80,300"),"M2,ON,204");
   currentUs+=300100;run();

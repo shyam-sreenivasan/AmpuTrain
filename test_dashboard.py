@@ -26,6 +26,7 @@ class DashboardTest(unittest.TestCase):
   return json.load(urllib.request.urlopen(req))
  def state(self):return json.load(urllib.request.urlopen(self.url+'/api/state'))
  def test_1_initial_states_and_defaults(self):
+  s=self.state();self.assertFalse(s['connected']);self.assertIsNone(s['session']);self.assertFalse(s['streaming']);self.controller.switch_source('virtual',self.port)
   s=self.state();self.assertTrue(all(x['state']=='DISABLED' for x in s['devices'].values()))
   self.assertEqual(s['configuration']['rate'],100)
   self.assertIn(b'AmpuTrain',urllib.request.urlopen(self.url).read())
@@ -37,7 +38,7 @@ class DashboardTest(unittest.TestCase):
   self.request('enable',{'device':'E1'});self.request('enable',{'device':'M1'})
   self.assertEqual(self.state()['devices']['E1']['state'],'ENABLED')
  def test_3_live_markers_motor(self):
-  self.request('live');time.sleep(.15)
+  self.request('new_session');self.request('live');time.sleep(.15)
   self.request('marker',{'marker':'start'})
   self.request('pulse',{'device':'M1','settings':{'intensity':72,'duration':150}})
   time.sleep(.25)
@@ -58,7 +59,7 @@ class DashboardTest(unittest.TestCase):
   cfg={**self.state()['configuration'],'E1':{'min':0,'max':400,'threshold':90}}
   self.request('apply',{'configuration':cfg})
   self.assertEqual(list(map(int,self.controller.app.cmd('GET_EMG','E1')[1:])),[0,400,90])
-  self.request('live');self.request('marker',{'marker':'start'})
+  self.request('new_session');self.request('live');time.sleep(.1);self.request('marker',{'marker':'start'})
   with self.assertRaises(urllib.error.HTTPError):
    self.request('apply',{'configuration':{**cfg,'E1':{'min':0,'max':400,'threshold':100}}})
   self.request('marker',{'marker':'stop'})
@@ -74,7 +75,7 @@ class DashboardTest(unittest.TestCase):
    self.request('save_defaults',{'configuration':cfg})
    self.request('consumer',{'name':'Game','connected':True})
    self.assertEqual(next(x for x in self.state()['consumers'] if x['name']=='Game')['state'],'CONNECTED')
-   self.request('live');time.sleep(.3)
+   self.request('new_session');self.request('live');time.sleep(.3)
    lines=b''
    for _ in range(10):
     r,_,_=select.select([master],[],[],.1)

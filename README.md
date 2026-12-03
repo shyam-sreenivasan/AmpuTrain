@@ -1,109 +1,111 @@
-# AmpuTrain Control Dashboard V3 — Sessions
+# AmpuTrain
 
-This release upgrades V2 to a session-focused web UI. The device-facing serial protocol, physical Arduino firmware and virtual Arduino are unchanged.
+Arduino-based EMG training hardware with a Python experiment orchestrator and web dashboard.
 
-## Run on Linux
+## Responsibilities
 
-Open two terminals in `bioe_dashboard_v3`:
+- **Arduino Uno firmware** (`firmware/bioe_controller/bioe_controller.ino`): E1 (A0) and E2 (A1) MyoWare **ENV** ADC acquisition, calibration and thresholding, `EMG` (100 Hz per enabled channel by default) and `EMG_STATE` (20 Hz) telemetry, M1 (D5) and M2 (D6) driver PWM pulses, device-clock timestamps and command ACKs. **No experiment/episode/session state.**
+- **Virtual Arduino** (`virtual_arduino.py`): a separate process implementing the **same** hardware serial protocol on a Linux PTY.
+- **Python orchestrator** (`orchestrator_core.py`): serial ACK matching, data capture, one session containing zero/one explicitly marked episode, timestamp estimation, CSV recording, state forwarding. Owns experiment state.
+- **Dashboard** (`dashboard.py` + `dashboard.html`): browser UI and HTTP endpoints; only requests actions and displays orchestrator state.
+- **Consumers** (`consumers.py`): optional independent Hapkit and Game serial endpoints. They receive only processed `EMG_STATE` values.
+- **Analysis** (`session_history.py`, `episode_analysis.py`): read-only post-session metrics.
+
+## Quick start (Ubuntu, Python 3.10+; standard library only)
+
+Terminal 1 (virtual hardware):
 
 ```bash
 python3 virtual_arduino.py
-python3 dashboard.py --source virtual --no-browser
 ```
 
-Open `http://127.0.0.1:8765` in your browser. For the real Uno, upload the included existing firmware and launch `python3 dashboard.py --source real --no-browser`, or switch to Real in the **New Session** page once its serial port is available.
-
-Python standard library only. Stop the virtual Arduino before using the real source if desired.
-
-## Pages
-
-- **Dashboard**: high-level counts and episode response-rate chart; expandable read-only session history and two-episode comparison.
-- **New Session**: the existing live EMG visualization, device controls, PWM pulses, downstream consumers, sampling-rate/threshold overrides, and record markers. Starting Live applies current form values, creates a new session folder and starts saving automatically.
-- **Configuration**: saved defaults in `config/defaults.json`; new session forms load these defaults without enabling devices.
-
-The left sidebar can collapse. `Stop Live` closes the active session and returns to the Dashboard.
-
-## Episode validity
-
-Each session holds **zero or one episode**. A valid episode requires exactly one successful explicit `RECORD_START` followed by a later `RECORD_STOP`. After `RECORD_STOP`, both marker controls are locked for that session. `Stop Live` does **not** fabricate a missing `RECORD_STOP`. All sessions, even incomplete ones, are saved. Data files of completed sessions are read-only through the UI; the application does not expose edit/delete endpoints.
-
-Metrics and comparisons use only samples between valid markers. The raw data for incomplete sessions remains viewable in the session explorer.
-
-## Basic response analysis (provisional)
-
-- Groups back-to-back M1+M2 ON events as one paired cue when within **100 ms**; these are commanded activations, not verified simultaneous physical vibration.
-- Detects **new** threshold OFF→ON transitions after each cue, within **2 seconds**.
-- For one-channel cues, the other EMG must remain inactive during this window. For a paired cue, both must cross and be co-active in at least one state sample.
-- Reports cue counts, misses, response rate, mean/median latency, and E1/E2 peak normalized amplitudes. These are exploratory software metrics, not validated clinical response measurements. ENV filtering, calibration changes, and lost messages affect interpretation.
-
-The configuration snapshot is saved at the marker start; the session start configuration is separately preserved.
-
-## Tests
+Optional Terminal 2 (virtual Game receiver):
 
 ```bash
-python3 -m unittest -v test_dashboard test_history test_session_lifecycle
+python3 virtual_consumer.py --path /tmp/ampu_game
 ```
 
-The Arduino Uno firmware has not been recompiled or tested against hardware as part of this UI release. **Human-connected electrode tests require the course electrical safety sign-off.**
+Terminal 3 (dashboard):
 
+```bash
+python3 dashboard.py --source virtual
+```
 
-## Downstream Integrations
+Browse to http://127.0.0.1:8765 if not opened automatically.
 
-AmpuTrain supports independent downstream systems such as Hapkit and a game. Both receive processed EMG activation data from the Python orchestrator.
+**Nothing is connected or streaming automatically.** In the dashboard: choose **Virtual** under Device Source → **Connect selected source** → enable **E1 / E2** → optionally **Apply settings to Arduino** → **Start New Session** → **Start Live** → optionally **Record marker / End marker** → **Stop live**. Raw ADC samples should appear in the rolling graph after E1/E2 are enabled and Live starts. Start New Session alone does not start sampling. Change thresholds outside an active episode only.
 
-### 1. Shared EMG Message Contract
+For a physical Arduino, flash `firmware/bioe_controller/bioe_controller.ino` using **Arduino Uno / 115200 baud**, connect via USB, and launch with `python3 dashboard.py --source real`. The configured real port is `/dev/ttyACM0` by default; change `config/defaults.json` if necessary. Close Arduino Serial Monitor before connecting. A physical Uno may reset when serial opens, so the serial interface waits for bootloader startup. Do not flash an older firmware version with episode commands; host and firmware should be updated together.
 
-All consumers receive newline-terminated messages in this format:
+**Bench-test only until electrical and course safety review is complete.** Motor pins control **external active-HIGH motor-driver inputs**, not bare motors. Power and ground wiring must follow the hardware design. Never power a motor directly from Uno GPIO. Keep electrodes off people during unapproved bench tests.
+
+## Session workflow
+
+1. **Connect:** status check (and stop a stale stream if the previous host crashed); hardware remains otherwise unchanged; no session.
+2. **Configure:** apply sensor calibration/threshold and motor settings, enable individual channels.
+3. **New Session:** Python creates `data/session_*` and records metadata, but stream remains OFF.
+4. **Start Live:** Python sends `CMD,id,STREAM,START`. Only enabled sensors stream `EMG,t_us,seq,E1|E2,adc`; processed combined states stream at 20 Hz. Python records and plots samples and forwards `EMG_STATE` to connected consumers.
+5. **Record marker / End marker:** Python writes `RECORD_START`/`RECORD_STOP` to `markers.csv`, with its best estimate of Arduino time (based on last received hardware timestamp and monotonic clock). **No MARK command goes to Arduino.** Exactly one ordered pair makes a valid episode; an unmatched start remains incomplete.
+6. **Stop live:** Python sends `STREAM,STOP`, closes and saves the session. Stop does not fabricate a Record Stop marker. A session with no Live is allowed and is incomplete.
+7. **History:** inspect immutable saved sessions, raw EMG and motor events, cue response metrics.
+
+Timestamps on Arduino messages originate from `micros()` and may wrap; Python unwraps for CSV recording. Python-created episode markers use an approximate clock mapping that includes USB/host scheduling uncertainty. They are **not** equivalent to hardware-timestamped triggers. Use a dedicated hardware sync signal if millisecond-accurate alignment becomes a requirement.
+
+## Hardware command contract
+
+All lines are ASCII newline-delimited, 115200 baud:
+
+```text
+CMD,1,STATUS
+ACK,1,OK,RATE=100,STREAM=OFF,...
+CMD,2,ENABLE,E1
+ACK,2,OK
+CMD,3,SET_EMG,E1,THRESHOLD,200
+ACK,3,OK
+CMD,4,STREAM,START
+ACK,4,OK
+EMG,123456,1,E1,417
+EMG_STATE,123500,1,41,0,0
+CMD,5,PULSE,M1,50,500
+MOTOR,130000,M1,ON,128
+MOTOR,630000,M1,OFF,0
+CMD,6,STREAM,STOP
+ACK,6,OK
+```
+
+Additional commands: `DISCOVER`, `DISABLE[,E1,E2,M1,M2]`, `GET_EMG,E1|E2`, `SET_RATE,hz`, `SET_EMG,channel,MIN|MAX|THRESHOLD,value`, `SET_MOTOR,motor,INTENSITY|DURATION,value`, `PULSE,motor[,intensity,duration]`. Device replies with `ACK,id,ERR,code` for rejected commands. `MARK`, `RECORD_START`, `RECORD_STOP`, and `EPISODE_ACTIVE` are **not** firmware operations.
+
+Amplitude is `clamp(100*(ADC-min)/(max-min),0,100)`; active means `ADC >= threshold`. An inactive channel can still have nonzero amplitude; a disabled channel reports 0/0. These readings are the raw ADC readings **of MyoWare's ENV output**, not the unfiltered high-frequency EMG waveform.
+
+## Downstream integrations
+
+### 1. Shared EMG message contract
+
+Consumers receive only the newline-terminated, timestamp-free message:
 
 ```text
 EMG_STATE,<E1_ACTIVE>,<E1_AMPLITUDE>,<E2_ACTIVE>,<E2_AMPLITUDE>
 ```
 
-Example:
+For example, `EMG_STATE,1,80,0,15`. ACTIVE is 0 or 1; AMPLITUDE is normalized to 0–100. Arduino calculates these; Python forwards them. Consumers do not need EMG calibration logic.
 
-```text
-EMG_STATE,1,80,0,15
+### 2. Hapkit integration
+
+Connect over a separate USB serial port (example `/dev/ttyACM1`). E1-only activation maps to movement right proportional to E1 amplitude; E2-only maps to movement left proportional to E2 amplitude; both-active maps to vibration; neither-active maps to neutral. Hapkit must enforce its own force/motor limits and stop safely on signal loss. This is an initial behavior mapping, not validated force control.
+
+### 3. Game integration
+
+Run the game independently and expose a Linux virtual serial port (example `/tmp/ampu_game`). Parse the same `EMG_STATE`, map E1-only/E2-only/both/neither to the game's controls, use amplitude for proportional control where appropriate, discard stale states, and return to neutral on signal loss. AmpuTrain owns no game-specific control logic.
+
+## Testing
+
+```bash
+python3 -m unittest -v test_dashboard test_session_lifecycle test_history test_architecture
+# Host-side C++ firmware smoke test (not an AVR compilation)
+g++ -std=c++17 -Ifirmware/tests firmware/tests/test_firmware.cpp -o /tmp/ampu_firmware_smoke
+/tmp/ampu_firmware_smoke
 ```
 
-- **ACTIVE:** `1` when the sensor crosses its activation threshold; otherwise `0`.
-- **AMPLITUDE:** Normalized EMG strength between 0 and 100, based on the sensor's calibrated range.
+The host-side firmware smoke test does **not** verify compilation against actual ATmega328P memory limits; compile and upload using Arduino IDE / arduino-cli before a physical-board run.
 
-Amplitude can be nonzero even when the sensor is inactive.
-
-The Arduino performs threshold detection and normalization. Python forwards the messages to connected consumers.
-
-### 2. Hapkit Integration
-
-**Communication:** USB serial to a separate Hapkit Arduino.
-
-**Expected behavior:**
-
-- E1 active only: Move Hapkit right, proportional to E1 amplitude.
-- E2 active only: Move Hapkit left, proportional to E2 amplitude.
-- Both active: Generate vibration instead of position control.
-- Neither active: Enter a neutral or inactive state.
-- Enforce motor limits and safely stop actuation if communication is lost.
-
-| EMG state | Example Hapkit action |
-|---|---|
-| `1,80,0,15` | Move right to 80% of configured range |
-| `0,10,1,70` | Move left to 70% of configured range |
-| `1,70,1,80` | Vibrate |
-| `0,10,0,15` | Neutral/inactive |
-
-The Hapkit controller is responsible for its own movement and safety logic.
-
-### 3. Game Integration
-
-**Communication:** Virtual serial port using a Linux pseudo-terminal (PTY).
-
-**Expected implementation:**
-
-- Run as an independent process and expose a virtual serial port.
-- Receive and parse `EMG_STATE` messages.
-- Map E1-only, E2-only, both-active, and neither-active states to game actions.
-- Use normalized amplitude for proportional game controls where appropriate.
-- Process the latest available state rather than delayed, outdated messages.
-- Return to a neutral state when communication stops.
-
-The game developer decides how each EMG state maps to game actions. AmpuTrain only provides the normalized activation data.
+Data remains under `data/` (ignored by Git). Configuration defaults are in `config/defaults.json`.

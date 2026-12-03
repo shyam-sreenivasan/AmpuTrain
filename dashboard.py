@@ -62,14 +62,8 @@ class Controller:
         self.port=port or self.config['sources'][source]
         self.app=None;self.connection_error=''
         self.hub=ConsumerHub(self.config['consumers'],self.port)
-        for attempt in range(3):
-            try:
-                self.switch_source(source,self.port)
-                break
-            except (OSError,ValueError,RuntimeError,TimeoutError) as exc:
-                self.connection_error=str(exc)
-                if attempt<2:time.sleep(.1)
-            # Dashboard stays alive with an offline device.
+        # Dashboard launch never opens USB or starts hardware. User explicitly connects.
+
 
 
     def apply_config(self,config):
@@ -105,33 +99,42 @@ class Controller:
                     issues=[str(exc)]
             if self.connection_error:issues.append(self.connection_error)
             return {'devices':{d:{'pin':p,'state':status.get(d,'UNKNOWN')} for d,p in (('E1','A0'),('E2','A1'),('M1','D5'),('M2','D6'))},
-                    'hardware':status,'configuration':self.config,'defaults':self.defaults,'session':self.app.session if self.app else None,
+                    'hardware':status,'configuration':self.config,'defaults':self.defaults,'session':self.app.session if self.app else None,'streaming':self.app.streaming if self.app else False,
                     'record_open':self.app.record_open if self.app else False,'marker_finished':self.app.marker_finished if self.app else False,'port':port,'source':self.source,
                     'connected':bool(status),'consumers':self.hub.infos(),'issues':issues}
 
-    def switch_source(self,source,port_override=None):
-        if source not in ('virtual','real'):raise ValueError('Unknown source')
-        if self.app is not None and self.app.session:raise ValueError('Stop live before changing Arduino source')
-        new_port=port_override or self.config['sources'][source]
-        if self.app is not None and new_port==self.port:
-            self.source=source;return f'Using {source} at {new_port}'
-        # Attempt the new port before touching the current one.
-        other=Orchestrator(new_port,self.root)
-        oldapp=self.app
+    def switch_source(self, source, port_override=None):
+        if source not in ('virtual', 'real'):
+            raise ValueError('Unknown source')
+        new_port = port_override or (self.port if source == self.source else self.config['sources'][source])
+        if self.app is not None and self.app.session:
+            raise ValueError('Close the session before changing Arduino source')
+        if self.app is not None and self.app.serial.running and new_port == self.port:
+            return f'Already connected to {source}: {new_port}'
+        # Disconnect the old reader before attempting another port.
+        if self.app is not None:
+            self.app.close()
+            self.app = None
+        self.hub.close()
         try:
-            other.cmd('DISABLE')
-            self.app=other
-            try:self.apply_config(self.config)
-            except Exception:self.app=oldapp;raise
-            self.hub.close()
-            self.hub=ConsumerHub(self.config['consumers'],new_port)
-            other.state_listener=self.hub.publish
-            self.port=new_port;self.source=source;self.connection_error=''
-            if oldapp:oldapp.close()
-        except Exception:
-            if self.app is not other:other.close()
+            other = Orchestrator(new_port, self.root)
+            fields = other.status()
+            if 'STREAM=ON' in fields:
+                # A previous Python process may have crashed, leaving Arduino streaming.
+                # Stop the stale acquisition; never start another stream implicitly.
+                other.cmd('STREAM', 'STOP')
+            # No ENABLE or STREAM START commands are sent during connection.
+            self.app = other
+            self.port, self.source = new_port, source
+            self.hub = ConsumerHub(self.config['consumers'], new_port)
+            self.app.state_listener = self.hub.publish
+            self.connection_error = ''
+            return f'Connected to {source}: {new_port}; streaming OFF'
+        except Exception as exc:
+            if 'other' in locals():
+                other.close()
+            self.connection_error = str(exc)
             raise
-        return f'Connected to {source}: {new_port}; all devices disabled'
 
     def act(self,action,payload):
         with self.lock:
@@ -144,6 +147,12 @@ class Controller:
                 info=self.hub.set_connected(payload.get('name'),bool(payload.get('connected')))
                 return f"{info['name']}: {info['state']}"
             if action=='switch_source':return self.switch_source(payload['source'])
+            if action=='disconnect':
+                if self.app is not None and self.app.session:raise ValueError('Stop and save the session before disconnecting')
+                self.hub.close()
+                if self.app is not None:self.app.close();self.app=None
+                self.connection_error=''
+                return 'Arduino disconnected'
             if self.app is None and action not in ('save_defaults',):raise RuntimeError('No Arduino connected; select a source')
             if action=='enable':
                 d=payload.get('device','')
@@ -184,15 +193,18 @@ class Controller:
                     except Exception as exc:responses.append(m+' failed: '+str(exc))
                 if any('failed' in x for x in responses):raise ValueError('; '.join(responses))
                 return '; '.join(responses)
-            if action=='live':
-                folder=self.app.start_live()
-                meta_file=folder/'session.json'
-                meta=json.loads(meta_file.read_text())
-                meta['calibration_at_start']={e:self.config[e] for e in ('E1','E2')}
-                meta['motors_at_start']={m:self.config[m] for m in ('M1','M2')}
-                meta['rate_at_start']=self.config['rate']
+            if action=='new_session':
+                folder = self.app.new_session()
+                meta_file = folder/'session.json'
+                meta = json.loads(meta_file.read_text())
+                meta['calibration_at_start'] = {e:self.config[e] for e in ('E1','E2')}
+                meta['motors_at_start'] = {m:self.config[m] for m in ('M1','M2')}
+                meta['rate_at_start'] = self.config['rate']
                 meta_file.write_text(json.dumps(meta,indent=2))
-                return 'Live session started: '+folder.name
+                return 'Session opened (Live OFF): '+folder.name
+            if action=='live':
+                self.app.start_live()
+                return 'Live acquisition started'
             if action=='stop_live':return 'Session saved: '+self.app.stop_live().name
             if action=='marker':
                 k=payload.get('marker')
@@ -254,7 +266,7 @@ def serve(controller,host='127.0.0.1',port=8765):
                 request=json.loads(self.rfile.read(length))
                 result=controller.act(request.get('action'),request.get('payload',{}))
                 self.reply({'ok':True,'message':result})
-            except (ValueError,KeyError,TypeError,RuntimeError,TimeoutError) as exc:self.reply({'ok':False,'error':str(exc)},400)
+            except (ValueError,KeyError,TypeError,RuntimeError,TimeoutError,OSError) as exc:self.reply({'ok':False,'error':str(exc)},400)
         def log_message(self,*args):pass
     server=ThreadingHTTPServer((host,port),Handler)
     return server
