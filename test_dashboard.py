@@ -84,31 +84,65 @@ class DashboardTest(unittest.TestCase):
   self.request('marker',{'marker':'stop'})
   self.request('apply',{'configuration':{**cfg,'E1':{'min':0,'max':400,'threshold':100}}})
   self.request('stop_live')
- def test_6_consumer_receives_only_emg_state(self):
-  import os,pty,tty,select
-  master,slave=pty.openpty();tty.setraw(slave)
+ def test_6_game_receives_emg_and_cues_live_motors(self):
+  import os, select
   link=str(Path(self.tmp.name)/'game_link')
-  Path(link).symlink_to(os.ttyname(slave))
+  cfg={**self.state()['configuration'],
+       'M1':{'intensity':60,'duration':100}, 'M2':{'intensity':40,'duration':100},
+       'consumers':[{'name':'Game','path':link},{'name':'Absent','path':str(Path(self.tmp.name)/'absent')}]}
+  self.request('save_defaults',{'configuration':cfg})
+  self.request('consumer',{'name':'Game','connected':True})
+  game=next(x for x in self.state()['consumers'] if x['name']=='Game')
+  self.assertEqual(game['state'],'CONNECTED')
+  fd=os.open(game['slave'],os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK)
   try:
-   cfg={**self.state()['configuration'],'consumers':[{'name':'Game','path':link},{'name':'Absent','path':str(Path(self.tmp.name)/'absent')}]}
-   self.request('save_defaults',{'configuration':cfg})
-   self.request('consumer',{'name':'Game','connected':True})
-   self.assertEqual(next(x for x in self.state()['consumers'] if x['name']=='Game')['state'],'CONNECTED')
-   self.request('new_session');self.request('live');time.sleep(.3)
+   self.request('new_session')
+   self.request('enable',{'device':'M1'})
+   self.request('live')
    lines=b''
-   for _ in range(10):
-    r,_,_=select.select([master],[],[],.1)
-    if r:lines+=os.read(master,4096)
-    if b'EMG_STATE' in lines:break
-   self.assertIn(b'EMG_STATE,',lines)
-   for line in lines.splitlines():
-    if line:self.assertEqual(len(line.split(b',')),5)
+   deadline=time.monotonic()+2
+   while b'\n' not in lines and time.monotonic()<deadline:
+    if select.select([fd],[],[],.1)[0]:lines+=os.read(fd,4096)
+   self.assertRegex(lines,rb'^EMG_STATE,[01],\d+,[01],\d+\n')
+
+   def motor_events():
+    return self.controller.app.snapshot()['motor']
+
+   def wait_for(predicate):
+    deadline=time.monotonic()+2
+    while not predicate():
+     self.assertLess(time.monotonic(),deadline)
+     time.sleep(.01)
+
+   os.write(fd,b'CUE,2,0\nCUE,0,0\nCUE,0,1\n')
+   consumer=self.controller.hub.items['Game']
+   wait_for(lambda: consumer.error == 'M2: DEVICE_DISABLED')
+   self.assertEqual(motor_events(),[])
+   os.write(fd,b'CUE,1')
+   os.write(fd,b',0\n')
+   wait_for(lambda: [(m['device'],m['event'],m['pwm']) for m in motor_events()]
+            == [('M1','ON',153),('M1','OFF',0)])
+
+   self.request('enable',{'device':'M2'})
+   os.write(fd,b'CUE,0,1\n')
+   wait_for(lambda: len(motor_events()) == 4)
+   self.assertEqual([(m['device'],m['event'],m['pwm']) for m in motor_events()][2:],
+                    [('M2','ON',102),('M2','OFF',0)])
+
+   os.write(fd,b'CUE,1,1\n')
+   wait_for(lambda: len(motor_events()) == 8)
+   self.assertCountEqual([(m['device'],m['event']) for m in motor_events()][4:],
+                         [('M1','ON'),('M2','ON'),('M1','OFF'),('M2','OFF')])
    self.request('stop_live')
+   os.write(fd,b'CUE,1,0\n')
+   wait_for(lambda: sum(line == 'CUE,1,0' for line in consumer.cues) == 2)
+   self.assertEqual(len(motor_events()),8)
    self.request('consumer',{'name':'Game','connected':False})
    with self.assertRaises(urllib.error.HTTPError):
     self.request('consumer',{'name':'Absent','connected':True})
-   self.assertIsNotNone(self.state()['hardware'])
-  finally:os.close(master);os.close(slave)
+   self.assertTrue(self.state()['connected'])
+  finally:
+   os.close(fd)
  def test_7_switch_sources(self):
   alt=str(Path(self.tmp.name)/'alternate')
   sim=subprocess.Popen(['python3',str(ROOT/'virtual_arduino.py'),'--port',alt],cwd=ROOT,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

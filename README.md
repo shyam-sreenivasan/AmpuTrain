@@ -109,3 +109,11 @@ g++ -std=c++17 -Ifirmware/tests firmware/tests/test_firmware.cpp -o /tmp/ampu_fi
 The host-side firmware smoke test does **not** verify compilation against actual ATmega328P memory limits; compile and upload using Arduino IDE / arduino-cli before a physical-board run.
 
 Data remains under `data/` (ignored by Git). Configuration defaults are in `config/defaults.json`.
+
+### Game haptic cues
+
+With the Game consumer connected and acquisition Live, the game can send
+`CUE,1,0` to pulse M1, `CUE,0,1` to pulse M2, or `CUE,1,1` to request
+both pulses in sequence. Each motor uses its configured intensity and
+duration and must be enabled in the dashboard. Actual motor events are
+recorded with the session.

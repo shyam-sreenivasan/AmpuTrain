@@ -61,10 +61,28 @@ class Controller:
         self.source=source
         self.port=port or self.config['sources'][source]
         self.app=None;self.connection_error=''
-        self.hub=ConsumerHub(self.config['consumers'],self.port)
+        self.hub=ConsumerHub(self.config['consumers'], self.port, self.handle_game_cue)
         # Dashboard launch never opens USB or starts hardware. User explicitly connects.
 
 
+    def handle_game_cue(self, consumer, motors):
+        # The PTY reader runs separately from acquisition. Drop cues if an
+        # ongoing dashboard operation would delay the feedback.
+        if not self.lock.acquire(timeout=0.2):
+            return 'Game cue skipped: dashboard busy'
+        try:
+            if (self.app is None or not self.app.streaming or consumer.stopping.is_set()
+                    or self.hub.items.get(consumer.name) is not consumer):
+                return ''
+            failures = []
+            for motor in motors:
+                try:
+                    self.app.cmd('PULSE', motor)
+                except (OSError, RuntimeError) as exc:
+                    failures.append(f'{motor}: {exc}')
+            return ', '.join(failures)
+        finally:
+            self.lock.release()
 
     def apply_config(self,config):
         config=validate(config)
@@ -126,7 +144,7 @@ class Controller:
             # No ENABLE or STREAM START commands are sent during connection.
             self.app = other
             self.port, self.source = new_port, source
-            self.hub = ConsumerHub(self.config['consumers'], new_port)
+            self.hub = ConsumerHub(self.config['consumers'], new_port, self.handle_game_cue)
             self.app.state_listener = self.hub.publish
             self.connection_error = ''
             return f'Connected to {source}: {new_port}; streaming OFF'
@@ -185,7 +203,7 @@ class Controller:
                     raise ValueError('Disconnect consumers before changing their definitions')
                 if self.app is not None:self.apply_config(cfg)
                 if cfg['consumers']!=list({'name':v.name,'path':v.path} for v in self.hub.items.values()):
-                    self.hub.close();self.hub=ConsumerHub(cfg['consumers'],self.port)
+                    self.hub.close();self.hub=ConsumerHub(cfg['consumers'], self.port, self.handle_game_cue)
                     if self.app is not None:self.app.state_listener=self.hub.publish
                 self.config_path.parent.mkdir(parents=True,exist_ok=True)
                 temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(cfg,indent=2)+'\n');temp.replace(self.config_path)

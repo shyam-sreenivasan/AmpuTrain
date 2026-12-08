@@ -80,15 +80,15 @@ class GamePTYConsumer(Consumer):
     """Own the PTY master and expose its slave for the game to read.
 
     The game opens `path` (a symlink to /dev/pts/N).  The orchestrator
-    writes EMG_STATE to the master. Incoming CUE lines are diagnostics only:
-    they are NOT forwarded to physical motors without an agreed protocol.
+    writes EMG_STATE to the master and dispatches valid game CUE lines.
     """
 
-    def __init__(self, name, path, source_path):
+    def __init__(self, name, path, source_path, on_cue=None):
         super().__init__(name, path, source_path)
         self.slave_fd = None
         self.reader = None
         self.cues = deque(maxlen=20)
+        self.on_cue = on_cue
         self.owned_link_target = None
 
     def connect(self):
@@ -132,6 +132,7 @@ class GamePTYConsumer(Consumer):
 
     def _read_cues(self):
         pending = b''
+        discard_line = False
         while not self.stopping.is_set():
             try:
                 fd = self.fd
@@ -145,12 +146,24 @@ class GamePTYConsumer(Consumer):
                     continue
                 pending += data
                 *lines, pending = pending.split(b'\n')
+                if discard_line and lines:
+                    lines.pop(0)
+                    discard_line = False
                 if len(pending) > 4096:
                     pending = b''
+                    discard_line = True
                 for line in lines:
-                    line = line.strip().decode('ascii', 'replace')
+                    if self.stopping.is_set():
+                        return
+                    line = line.removesuffix(b'\r').decode('ascii', 'replace')
                     if line:
                         self.cues.append(line)
+                    fields = line.split(',')
+                    if (self.on_cue and len(fields) == 3 and fields[0] == 'CUE'
+                            and all(flag in ('0', '1') for flag in fields[1:])):
+                        motors = tuple(motor for motor, flag in zip(('M1', 'M2'), fields[1:]) if flag == '1')
+                        if motors:
+                            self.error = self.on_cue(self, motors)
             except (OSError, ValueError):
                 return
 
@@ -185,8 +198,14 @@ class GamePTYConsumer(Consumer):
 
 
 class ConsumerHub:
-    def __init__(self,definitions,source_path):
-        self.items={x['name']:(GamePTYConsumer if x['name'].casefold() == 'game' else Consumer)(x['name'],x['path'],source_path) for x in definitions}
+    def __init__(self, definitions, source_path, on_game_cue=None):
+        self.items = {}
+        for definition in definitions:
+            name, path = definition['name'], definition['path']
+            if name.casefold() == 'game':
+                self.items[name] = GamePTYConsumer(name, path, source_path, on_game_cue)
+            else:
+                self.items[name] = Consumer(name, path, source_path)
 
     def publish(self,e):
         # Consumers see only processed state without acquisition timestamp.
