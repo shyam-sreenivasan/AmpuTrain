@@ -279,7 +279,8 @@ class Game:
         self.emg = emg                  # optional EMG input (see emg_input.py); the keyboard always works too
         pygame.init()
         pygame.display.set_caption("AmpuTrain")
-        self.screen = pygame.display.set_mode((W, H))
+        pygame.display.set_mode((W, H), pygame.RESIZABLE)
+        self.screen = pygame.Surface((W, H)).convert()
         self.clock = pygame.time.Clock()
         self.font_s = pygame.font.SysFont("consolas,couriernew,monospace", 18)
         self.font_b = pygame.font.SysFont("consolas,couriernew,monospace", 16, bold=True)
@@ -679,6 +680,17 @@ class Game:
             centered(self.font_l, self.over_msg, 215, (255, 255, 255))
             centered(self.font_s, f"Distance {self.score}  -  press Up or Down to retry", 255, (255, 255, 255))
 
+    def present(self):
+        window = pygame.display.get_surface()
+        viewport = self.screen.get_rect().fit(window.get_rect())
+        frame = self.screen
+        if viewport.size != frame.get_size():
+            frame = pygame.transform.smoothscale(frame, viewport.size)
+        if viewport != window.get_rect():
+            window.fill((0, 0, 0))
+        window.blit(frame, viewport)
+        pygame.display.flip()
+
     # -- main loop -----------------------------------------------------------
     def run(self):
         running = True
@@ -700,7 +712,7 @@ class Game:
                     self.do_action(action)
             self.update(dt)
             self.draw()
-            pygame.display.flip()
+            self.present()
         if self.emg:
             self.emg.stop()
         pygame.quit()
