@@ -1,5 +1,6 @@
 """Optional downstream serial destinations; nonblocking, latest-state forwarding."""
-import errno, os, queue, termios, threading, tty
+import errno, os, pty, queue, select, termios, threading, tty
+from collections import deque
 
 class Consumer:
     def __init__(self,name,path,source_path):
@@ -18,7 +19,7 @@ class Consumer:
                 attrs=termios.tcgetattr(fd)
                 attrs[4]=attrs[5]=termios.B115200
                 termios.tcsetattr(fd,termios.TCSANOW,attrs)
-            except (OSError,ValueError) as exc:
+            except (OSError,ValueError,termios.error) as exc:
                 self.error=str(exc)
                 raise RuntimeError(f'{self.name} unavailable: {exc}') from exc
             self.fd=fd;self.error='';self.stopping.clear()
@@ -41,7 +42,7 @@ class Consumer:
                         self.dropped+=1;break
                     offset+=os.write(self.fd,msg[offset:])
                 if offset==len(msg):self.sent+=1
-            except (OSError,ValueError) as exc:
+            except (OSError,ValueError,termios.error) as exc:
                 with self.lock:
                     self.error='Serial disconnected: '+str(exc)
                     if self.fd is not None:
@@ -75,9 +76,117 @@ class Consumer:
     def info(self):
         return dict(name=self.name,path=self.path,state='CONNECTED' if self.fd is not None else 'DISCONNECTED',error=self.error,sent=self.sent,dropped=self.dropped)
 
+class GamePTYConsumer(Consumer):
+    """Own the PTY master and expose its slave for the game to read.
+
+    The game opens `path` (a symlink to /dev/pts/N).  The orchestrator
+    writes EMG_STATE to the master. Incoming CUE lines are diagnostics only:
+    they are NOT forwarded to physical motors without an agreed protocol.
+    """
+
+    def __init__(self, name, path, source_path):
+        super().__init__(name, path, source_path)
+        self.slave_fd = None
+        self.reader = None
+        self.cues = deque(maxlen=20)
+        self.owned_link_target = None
+
+    def connect(self):
+        with self.lock:
+            if self.fd is not None:
+                return
+            if os.path.realpath(self.path) == os.path.realpath(self.source_path):
+                raise ValueError('Consumer cannot share the EMG serial port')
+            master = slave = None
+            try:
+                if os.path.lexists(self.path):
+                    # Never silently replace somebody else's active PTY.
+                    if not os.path.islink(self.path) or os.path.exists(self.path):
+                        raise RuntimeError(f'{self.path} already exists; stop the old bridge or remove the conflicting file')
+                    os.unlink(self.path)  # dangling symlink left by a crashed bridge
+                master, slave = pty.openpty()
+                tty.setraw(slave)
+                slave_path = os.ttyname(slave)
+                os.symlink(slave_path, self.path)
+                os.set_blocking(master, False)
+                self.fd = master
+                self.slave_fd = slave  # Keep master alive even before game opens slave.
+                self.owned_link_target = slave_path
+                self.error = ''
+                self.stopping.clear()
+                self.thread = threading.Thread(target=self._writer, daemon=True)
+                self.reader = threading.Thread(target=self._read_cues, daemon=True)
+                self.thread.start()
+                self.reader.start()
+            except (OSError, ValueError, RuntimeError) as exc:
+                for descriptor in (master, slave):
+                    if descriptor is not None:
+                        try: os.close(descriptor)
+                        except OSError: pass
+                if self.owned_link_target and os.path.islink(self.path) and os.readlink(self.path) == self.owned_link_target:
+                    os.unlink(self.path)
+                self.fd = self.slave_fd = None
+                self.owned_link_target = None
+                self.error = str(exc)
+                raise RuntimeError(f'{self.name} unavailable: {exc}') from exc
+
+    def _read_cues(self):
+        pending = b''
+        while not self.stopping.is_set():
+            try:
+                fd = self.fd
+                if fd is None:
+                    return
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if not ready:
+                    continue
+                data = os.read(fd, 1024)
+                if not data:
+                    continue
+                pending += data
+                *lines, pending = pending.split(b'\n')
+                if len(pending) > 4096:
+                    pending = b''
+                for line in lines:
+                    line = line.strip().decode('ascii', 'replace')
+                    if line:
+                        self.cues.append(line)
+            except (OSError, ValueError):
+                return
+
+    def disconnect(self):
+        with self.lock:
+            self.stopping.set()
+            fd, slave = self.fd, self.slave_fd
+            self.fd = self.slave_fd = None
+            writer, reader = self.thread, self.reader
+            self.thread = self.reader = None
+            link = self.owned_link_target
+            self.owned_link_target = None
+            while not self.pending.empty():
+                try: self.pending.get_nowait()
+                except queue.Empty: break
+        for descriptor in (fd, slave):
+            if descriptor is not None:
+                try: os.close(descriptor)
+                except OSError: pass
+        for thread in (writer, reader):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=0.5)
+        if link and os.path.islink(self.path) and os.readlink(self.path) == link:
+            os.unlink(self.path)
+
+    def info(self):
+        result = super().info()
+        result['type'] = 'pty'
+        result['slave'] = self.owned_link_target
+        result['received_cues'] = list(self.cues)
+        return result
+
+
 class ConsumerHub:
     def __init__(self,definitions,source_path):
-        self.items={x['name']:Consumer(x['name'],x['path'],source_path) for x in definitions}
+        self.items={x['name']:(GamePTYConsumer if x['name'].casefold() == 'game' else Consumer)(x['name'],x['path'],source_path) for x in definitions}
 
     def publish(self,e):
         # Consumers see only processed state without acquisition timestamp.

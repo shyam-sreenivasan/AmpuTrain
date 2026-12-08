@@ -59,7 +59,26 @@ class DashboardTest(unittest.TestCase):
   cfg={**self.state()['configuration'],'E1':{'min':0,'max':400,'threshold':90}}
   self.request('apply',{'configuration':cfg})
   self.assertEqual(list(map(int,self.controller.app.cmd('GET_EMG','E1')[1:])),[0,400,90])
-  self.request('new_session');self.request('live');time.sleep(.1);self.request('marker',{'marker':'start'})
+  self.request('new_session')
+  update={'session':self.state()['session'],'device':'E1','threshold':130}
+  with self.assertRaises(urllib.error.HTTPError):
+   self.request('set_threshold',update)
+  self.request('live')
+  defaults=self.state()['defaults']
+  self.request('set_threshold',update)
+  self.request('set_threshold',{**update,'device':'E2','threshold':180})
+  for device,expected in [('E1',[0,400,130]),('E2',[0,1023,180])]:
+   self.assertEqual(list(map(int,self.controller.app.cmd('GET_EMG',device)[1:])),expected)
+  live=self.state()
+  self.assertTrue(live['streaming'])
+  self.assertEqual(live['configuration']['E1']['threshold'],130)
+  self.assertEqual(live['configuration']['E2']['threshold'],180)
+  self.assertEqual(live['defaults'],defaults)
+  with self.assertRaises(urllib.error.HTTPError):
+   self.request('set_threshold',{**update,'threshold':401})
+  self.request('marker',{'marker':'start'})
+  with self.assertRaises(urllib.error.HTTPError):
+   self.request('set_threshold',{**update,'threshold':140})
   with self.assertRaises(urllib.error.HTTPError):
    self.request('apply',{'configuration':{**cfg,'E1':{'min':0,'max':400,'threshold':100}}})
   self.request('marker',{'marker':'stop'})

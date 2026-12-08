@@ -165,6 +165,20 @@ class Controller:
             if action=='apply':
                 cfg=validate({**self.config,**payload['configuration']})
                 self.apply_config(cfg);return 'Configuration applied; defaults unchanged'
+            if action == 'set_threshold':
+                if not self.app.streaming or payload.get('session') != self.app.session:
+                    raise ValueError('Start Live in the current session before adjusting thresholds')
+                if self.app.record_open:
+                    raise ValueError('Threshold changes blocked during a marked episode')
+                device, threshold = payload.get('device'), payload.get('threshold')
+                if device not in ('E1', 'E2'):
+                    raise ValueError('Invalid EMG device')
+                calibration = self.config[device]
+                if type(threshold) is not int or not calibration['min'] <= threshold <= calibration['max']:
+                    raise ValueError(f'Invalid {device} threshold for its calibration range')
+                self.app.cmd('SET_EMG', device, 'THRESHOLD', threshold)
+                self.config = {**self.config, device: {**calibration, 'threshold': threshold}}
+                return f'{device} threshold set to {threshold} ADC'
             if action=='save_defaults':
                 cfg=validate({**self.config,**payload['configuration']})
                 if cfg['consumers']!=self.config['consumers'] and any(c.fd is not None for c in self.hub.items.values()):

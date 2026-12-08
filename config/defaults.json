@@ -11,12 +11,12 @@
   "E1": {
     "min": 0,
     "max": 1023,
-    "threshold": 600
+    "threshold": 450
   },
   "E2": {
     "min": 0,
     "max": 1023,
-    "threshold": 600
+    "threshold": 546
   },
   "sources": {
     "virtual": "/tmp/bioe_virtual_arduino",
@@ -29,7 +29,7 @@
     },
     {
       "name": "Game",
-      "path": "/tmp/ampu_game"
+      "path": "/tmp/amputrain"
     }
   ]
 }
